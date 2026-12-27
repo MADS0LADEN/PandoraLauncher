@@ -127,6 +127,18 @@ struct InstalledContentIds {
 
 impl BackendState {
     pub async fn install_content(self: &Arc<Self>, content: ContentInstall, modal_action: ModalAction) {
+        if let Err(error) = self.try_install_content(content, &modal_action).await {
+            modal_action.set_finished_with_error(error);
+        }
+    }
+
+    /// Same as [`Self::install_content`], but returns the error instead of finishing the modal action with it.
+    /// Useful when multiple installs share a single modal action
+    pub async fn try_install_content(
+        self: &Arc<Self>,
+        content: ContentInstall,
+        modal_action: &ModalAction,
+    ) -> Result<(), Arc<str>> {
         let needs_installed_content_ids = content.files.iter().any(|content_file| {
             match content_file.download {
                 ContentDownload::Modrinth {
@@ -181,7 +193,7 @@ impl BackendState {
         for content_file in content.files.iter() {
             tasks.push(self.install_into_content_library(
                 &content,
-                &modal_action,
+                modal_action,
                 content_file,
                 installed_content_ids.as_ref(),
                 false,
@@ -194,8 +206,7 @@ impl BackendState {
         let mut files = match result {
             Ok(files) => files,
             Err(error) => {
-                modal_action.set_finished_with_error(Arc::from(format!("{}", error).as_str()));
-                return;
+                return Err(format!("{error}").into());
             },
         };
 
@@ -210,7 +221,7 @@ impl BackendState {
             for dependency in &dependencies {
                 new_tasks.push(self.install_into_content_library(
                     &content,
-                    &modal_action,
+                    modal_action,
                     dependency,
                     installed_content_ids.as_ref(),
                     true,
@@ -234,6 +245,7 @@ impl BackendState {
         let minecraft_version = content.minecraft_version;
 
         let mut instance_lock_guard = None;
+        let mut install_error = None;
 
         let content_directories = if let bridge::install::InstallTarget::Instance(instance_id) = content.target {
             let mut instance_state = self.instance_state.write();
@@ -310,7 +322,7 @@ impl BackendState {
                     Err(err) => {
                         log::error!("Failed to install content to {:?}: {err}", target_path);
                         let message = format!("Failed to install content to {}: {err}", target_path.display());
-                        modal_action.set_finished_with_error(Arc::from(message.as_str()));
+                        install_error = Some(message.into());
                     },
                 }
             }
@@ -319,6 +331,11 @@ impl BackendState {
         }
 
         drop(instance_lock_guard);
+
+        match install_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     async fn install_into_content_library(

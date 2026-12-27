@@ -959,6 +959,7 @@ impl BackendState {
                 content_ids,
                 modal_action,
             } => {
+                let mut failures: Vec<Arc<str>> = Vec::new();
                 let content_installs = if let Some(instance) = self.instance_state.write().instances.get_mut(id) {
                     let configuration = instance.configuration.get();
                     let (loader, minecraft_version) = (configuration.loader, configuration.minecraft_version);
@@ -967,9 +968,10 @@ impl BackendState {
 
                     for content_id in content_ids {
                         let Some((mod_summary, _)) = instance.try_get_content(content_id) else {
-                            self.send.send_error("Can't update mod in instance, unknown mod id");
+                            failures.push("Can't update mod in instance, unknown mod id".into());
                             continue;
                         };
+                        let filename = mod_summary.filename.clone();
 
                         let Some(update_info) = updates
                             .get(&ContentUpdateKey {
@@ -979,30 +981,31 @@ impl BackendState {
                             })
                             .cloned()
                         else {
-                            self.send.send_error("Can't update mod in instance, missing update action");
+                            failures.push(format!("{filename}: missing update action").into());
                             continue;
                         };
 
                         match update_info {
                             ContentUpdateAction::ErrorNotFound => {
-                                self.send.send_error("Can't update mod in instance, 404 not found");
+                                failures.push(format!("{filename}: 404 not found").into());
                                 continue;
                             },
                             ContentUpdateAction::ErrorInvalidHash => {
-                                self.send.send_error("Can't update mod in instance, returned invalid hash");
+                                failures.push(format!("{filename}: returned invalid hash").into());
                                 continue;
                             },
                             ContentUpdateAction::AlreadyUpToDate => {
-                                self.send.send_error("Can't update mod in instance, already up-to-date");
+                                failures.push(format!("{filename}: already up-to-date").into());
                                 continue;
                             },
                             ContentUpdateAction::ManualInstall => {
-                                self.send.send_error("Can't update mod in instance, mod was manually installed");
+                                failures.push(format!("{filename}: mod was manually installed").into());
                                 continue;
                             },
                             ContentUpdateAction::Modrinth { file, project_id } => {
                                 let Some(mut new_path) = mod_summary.relative_path.with_file_name(&*file.filename)
                                 else {
+                                    failures.push(format!("{filename}: invalid filename for update").into());
                                     continue;
                                 };
                                 if !mod_summary.enabled {
@@ -1012,33 +1015,38 @@ impl BackendState {
                                 let mut hash = [0u8; 20];
                                 let Ok(_) = hex::decode_to_slice(&*file.hashes.sha1, &mut hash) else {
                                     log::warn!("File {} has invalid sha1: {}", file.filename, file.hashes.sha1);
+                                    failures.push(format!("{filename}: returned invalid hash").into());
                                     continue;
                                 };
 
-                                content_installs.push(ContentInstall {
-                                    target: InstallTarget::Instance(id),
-                                    loader,
-                                    minecraft_version,
-                                    files: [ContentInstallFile {
-                                        replace_old: Some(mod_summary.instance_path()),
-                                        path: ContentInstallPath::InContentFolder {
-                                            folder: Some(mod_summary.content_folder),
-                                            path: Some(new_path),
-                                        },
-                                        download: ContentDownload::Url {
-                                            url: file.url.clone(),
-                                            sha1: hash,
-                                            size: file.size,
-                                        },
-                                        content_source: ContentSource::ModrinthProject { project_id },
-                                        reason: ContentInstallReason::Update,
-                                    }]
-                                    .into(),
-                                });
+                                content_installs.push((
+                                    filename,
+                                    ContentInstall {
+                                        target: InstallTarget::Instance(id),
+                                        loader,
+                                        minecraft_version,
+                                        files: [ContentInstallFile {
+                                            replace_old: Some(mod_summary.instance_path()),
+                                            path: ContentInstallPath::InContentFolder {
+                                                folder: Some(mod_summary.content_folder),
+                                                path: Some(new_path),
+                                            },
+                                            download: ContentDownload::Url {
+                                                url: file.url.clone(),
+                                                sha1: hash,
+                                                size: file.size,
+                                            },
+                                            content_source: ContentSource::ModrinthProject { project_id },
+                                            reason: ContentInstallReason::Update,
+                                        }]
+                                        .into(),
+                                    },
+                                ));
                             },
                             ContentUpdateAction::Curseforge { file, project_id } => {
                                 let Some(mut new_path) = mod_summary.relative_path.with_file_name(&file.file_name)
                                 else {
+                                    failures.push(format!("{filename}: invalid filename for update").into());
                                     continue;
                                 };
                                 if !mod_summary.enabled {
@@ -1051,43 +1059,46 @@ impl BackendState {
                                     .find(|hash| hash.algo == CurseforgeHashAlgo::Sha1)
                                     .map(|hash| &hash.value);
                                 let Some(sha1) = sha1 else {
-                                    self.send.send_error("Can't update mod in instance, missing sha1 hash");
+                                    failures.push(format!("{filename}: missing sha1 hash").into());
                                     continue;
                                 };
 
                                 let mut hash = [0u8; 20];
                                 let Ok(_) = hex::decode_to_slice(&**sha1, &mut hash) else {
                                     log::warn!("File {} has invalid sha1: {}", file.file_name, sha1);
+                                    failures.push(format!("{filename}: returned invalid hash").into());
                                     continue;
                                 };
 
                                 let Some(url) = file.download_url.clone() else {
-                                    self.send.send_error(
-                                        "Can't update mod in instance, author has blocked third party downloads",
-                                    );
+                                    failures
+                                        .push(format!("{filename}: author has blocked third party downloads").into());
                                     continue;
                                 };
 
-                                content_installs.push(ContentInstall {
-                                    target: InstallTarget::Instance(id),
-                                    loader,
-                                    minecraft_version,
-                                    files: [ContentInstallFile {
-                                        replace_old: Some(mod_summary.instance_path()),
-                                        path: ContentInstallPath::InContentFolder {
-                                            folder: Some(mod_summary.content_folder),
-                                            path: Some(new_path),
-                                        },
-                                        download: ContentDownload::Url {
-                                            url,
-                                            sha1: hash,
-                                            size: file.file_length as usize,
-                                        },
-                                        content_source: ContentSource::CurseforgeProject { project_id },
-                                        reason: ContentInstallReason::Update,
-                                    }]
-                                    .into(),
-                                });
+                                content_installs.push((
+                                    filename,
+                                    ContentInstall {
+                                        target: InstallTarget::Instance(id),
+                                        loader,
+                                        minecraft_version,
+                                        files: [ContentInstallFile {
+                                            replace_old: Some(mod_summary.instance_path()),
+                                            path: ContentInstallPath::InContentFolder {
+                                                folder: Some(mod_summary.content_folder),
+                                                path: Some(new_path),
+                                            },
+                                            download: ContentDownload::Url {
+                                                url,
+                                                sha1: hash,
+                                                size: file.file_length as usize,
+                                            },
+                                            content_source: ContentSource::CurseforgeProject { project_id },
+                                            reason: ContentInstallReason::Update,
+                                        }]
+                                        .into(),
+                                    },
+                                ));
                             },
                         }
                     }
@@ -1099,11 +1110,33 @@ impl BackendState {
                     return;
                 };
 
-                for content_install in content_installs {
-                    self.install_content(content_install, modal_action.clone()).await;
-                }
-                modal_action.set_finished();
-                self.send.send(MessageToFrontend::Refresh);
+                // Don't block the backend while downloading, otherwise further updates would be queued up
+                // until after the content folder is reloaded, at which point their content ids are invalid
+                let this = self.clone();
+                tokio::task::spawn(async move {
+                    let results =
+                        futures::future::join_all(content_installs.into_iter().map(|(filename, content_install)| {
+                            let this = &this;
+                            let modal_action = &modal_action;
+                            async move {
+                                this.try_install_content(content_install, modal_action)
+                                    .await
+                                    .map_err(|error| Arc::<str>::from(format!("{filename}: {error}")))
+                            }
+                        }))
+                        .await;
+                    failures.extend(results.into_iter().filter_map(Result::err));
+
+                    if failures.is_empty() {
+                        modal_action.set_finished();
+                    } else {
+                        for failure in &failures {
+                            log::error!("Failed to update content: {failure}");
+                        }
+                        modal_action.set_finished_with_error(failures.join("\n").into());
+                    }
+                    this.send.send(MessageToFrontend::Refresh);
+                });
             },
             MessageToBackend::UnzipModpack {
                 id,

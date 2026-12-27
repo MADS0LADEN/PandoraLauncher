@@ -398,7 +398,11 @@ pub fn update_mods(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let mods: Vec<(InstanceContentID, u64)> = mods.into_iter().collect();
+    let mods: Vec<(InstanceContentID, u64)> = {
+        // Skip anything that is already being updated
+        let updating = updating.lock();
+        mods.into_iter().filter(|(_, filename_hash)| !updating.contains(filename_hash)).collect()
+    };
     if mods.is_empty() {
         return;
     }
